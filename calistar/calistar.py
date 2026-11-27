@@ -6,6 +6,7 @@ import json
 import socket
 import urllib.request
 import warnings
+
 from copy import copy
 from pathlib import Path
 
@@ -13,9 +14,9 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 import pooch
+
 from astropy.coordinates import SkyCoord
 from astropy.table import Table
-from astroquery.gaia import Gaia
 from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
 from beartype import beartype, typing
@@ -26,9 +27,6 @@ from gaiaxpy.core.generic_functions import correlation_to_covariance
 from tqdm import tqdm
 
 from ._version import __version__, __version_tuple__
-
-# No limit on the number of rows with a Gaia query
-Gaia.ROW_LIMIT = -1
 
 
 class CaliStar:
@@ -44,6 +42,7 @@ class CaliStar:
         gaia_release: typing.Optional[str] = None,
         simbad_server: typing.Optional[str] = None,
         vizier_server: typing.Optional[str] = None,
+        skip_gaia: bool = False,
     ) -> None:
         """
         Parameters
@@ -68,6 +67,11 @@ class CaliStar:
             (``"vizier.cds.unistra.fr"``) is used when the argument is
             set to ``None``. If the main server is down, a mirror such as
             ``"vizier.cfa.harvard.edu"`` can be used.
+        skip_gaia : bool
+            Skip querying the Gaia archive, including the astrometry,
+            photometry, XP spectrum, and astrophysical parameters.
+            Queries to SIMBAD, VizieR, and the WDS catalog are still
+            performed. The default is ``False``.
 
         Returns
         -------
@@ -79,15 +83,27 @@ class CaliStar:
 
         # Internal Simbad instance to carry server url
         # No check for None in astroquery so we have to set it as an attribute below
-        self.simbad = Simbad()
+
+        self.simbad = Simbad(timeout=60.0)
         if simbad_server is not None:
             self.simbad.server = simbad_server
 
         # Internal Vizier instance to carry server url
         # Like Simbad, needs to be set as an attribute
-        self.vizier = Vizier()
+
+        self.vizier = Vizier(timeout=60.0)
         if vizier_server is not None:
             self.vizier.VIZIER_SERVER = vizier_server
+
+        # Optionally skip Gaia query
+
+        self.skip_gaia = skip_gaia
+
+        if not self.skip_gaia:
+            from astroquery.gaia import Gaia
+
+            # No limit on the number of rows with a Gaia query
+            Gaia.ROW_LIMIT = -1
 
         # Check if there is a new version available
 
@@ -150,16 +166,19 @@ class CaliStar:
         # Set the Gaia source catalog
 
         if self.gaia_release == "DR2":
-            Gaia.MAIN_GAIA_TABLE = "gaiadr2.gaia_source"
             self.gaia_idx = 2
+            if not self.skip_gaia:
+                Gaia.MAIN_GAIA_TABLE = "gaiadr2.gaia_source"
 
         elif self.gaia_release == "EDR3":
-            Gaia.MAIN_GAIA_TABLE = "gaiaedr3.gaia_source"
             self.gaia_idx = 3
+            if not self.skip_gaia:
+                Gaia.MAIN_GAIA_TABLE = "gaiaedr3.gaia_source"
 
         elif self.gaia_release == "DR3":
-            Gaia.MAIN_GAIA_TABLE = "gaiadr3.gaia_source"
             self.gaia_idx = 3
+            if not self.skip_gaia:
+                Gaia.MAIN_GAIA_TABLE = "gaiadr3.gaia_source"
 
         # Filter IDs from the SVO Filter Profile Service
 
@@ -240,408 +259,414 @@ class CaliStar:
             Dictionary with the properties of the target star.
         """
 
-        target_dict = {}
-
         # List all Gaia tables
 
         # for table_item in Gaia.load_tables(only_names=True):
         #     print(table_item.get_qualified_name())
 
-        # Gaia query for selected Gaia source ID
+        target_dict = {
+            "Gaia ID": int(self.gaia_source),
+            "Gaia release": self.gaia_release,
+        }
 
-        gaia_query = f"""
-        SELECT *
-        FROM gaia{self.gaia_release.lower()}.gaia_source
-        WHERE source_id = {self.gaia_source}
-        """
-
-        # Launch the Gaia job and get the results
-
-        print(f"\n-> Querying GAIA {self.gaia_release}...\n")
-
-        gaia_job = Gaia.launch_job(gaia_query, dump_to_file=False, verbose=False)
-        gaia_result = gaia_job.get_results()
-
-        # print(gaia_result.columns)
-
-        if self.gaia_release == "DR2":
-            # Gaia DR2 VEGAMAG zero points
-            # https://www.cosmos.esa.int/web/gaia/iow_20180316
-
-            gaia_g_zp = (25.6914396869, 0.0011309370)
-            gaia_bp_zp = (25.3488107670, 0.0004899854)
-            gaia_rp_zp = (24.7626744847, 0.0035071711)
-
-        elif self.gaia_release in ["EDR3", "DR3"]:
-            # Gaia (E)DR3 VEGAMAG zero points
-            # https://www.cosmos.esa.int/web/gaia/edr3-passbands
-
-            gaia_g_zp = (25.6873668671, 0.0027553202)
-            gaia_bp_zp = (25.3385422158, 0.0027901700)
-            gaia_rp_zp = (24.7478955012, 0.0037793818)
+        if self.skip_gaia:
+            print("\n-> Skipping Gaia archive queries...")
 
         else:
-            raise ValueError(
-                f"The '{self.gaia_release}' data release is not supported."
-            )
-
-        # Magnitude error, assuming Delta_f << f
-        # Delta_m = -2.5/ln(10) Delta_f/f
-        # Add in quadrature the uncertainty on the zero point
-
-        mag_g_error = (
-            -2.5 / np.log(10.0) / gaia_result["phot_g_mean_flux_over_error"][0]
-        )
-
-        mag_g_error = np.sqrt(mag_g_error**2 + gaia_g_zp[1] ** 2)
-
-        mag_bp_error = (
-            -2.5 / np.log(10.0) / gaia_result["phot_bp_mean_flux_over_error"][0]
-        )
-
-        mag_bp_error = np.sqrt(mag_bp_error**2 + gaia_bp_zp[1] ** 2)
-
-        mag_rp_error = (
-            -2.5 / np.log(10.0) / gaia_result["phot_rp_mean_flux_over_error"][0]
-        )
-
-        mag_rp_error = np.sqrt(mag_rp_error**2 + gaia_rp_zp[1] ** 2)
-
-        if "SOURCE_ID" in gaia_result.columns:
-            gaia_source_id = int(gaia_result["SOURCE_ID"][0])
-        elif "source_id" in gaia_result.columns:
-            gaia_source_id = int(gaia_result["source_id"][0])
-        else:
-            raise ValueError(f"Gaia source ID not found in {gaia_result}")
-
-        target_dict["Gaia ID"] = gaia_source_id
-
-        target_dict["Gaia release"] = self.gaia_release
-
-        target_dict["Gaia epoch"] = gaia_result["ref_epoch"][0]
-
-        target_dict["Gaia RA"] = (
-            float(gaia_result["ra"][0]),  # (deg)
-            float(gaia_result["ra_error"][0] * 1e-3 / 3600.0),  # (mas) -> (deg)
-        )
-
-        target_dict["Gaia Dec"] = (
-            float(gaia_result["dec"][0]),  # (deg)
-            float(gaia_result["dec_error"][0] * 1e-3 / 3600.0),  # (mas) -> (deg)
-        )
-
-        target_dict["Gaia pm RA"] = (
-            float(gaia_result["pmra"][0]),  # (mas yr-1)
-            float(gaia_result["pmra_error"][0]),  # (mas yr-1)
-        )
-
-        target_dict["Gaia pm Dec"] = (
-            float(gaia_result["pmdec"][0]),  # (mas yr-1)
-            float(gaia_result["pmdec_error"][0]),  # (mas yr-1)
-        )
-
-        target_dict["Gaia parallax"] = (
-            float(gaia_result["parallax"][0]),  # (mas)
-            float(gaia_result["parallax_error"][0]),  # (mas)
-        )
-
-        if "phot_g_mean_mag" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["phot_g_mean_mag"][0]):
-                target_dict[f"GAIA/GAIA{self.gaia_idx}.G"] = (
-                    float(gaia_result["phot_g_mean_mag"][0]),
-                    mag_g_error,
-                )
-
-                print(
-                    f"\nG mag = {gaia_result['phot_g_mean_mag'][0]:.6f} +/- {mag_g_error:.6f}"
-                )
-
-        if "phot_bp_mean_mag" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["phot_bp_mean_mag"][0]):
-                target_dict[f"GAIA/GAIA{self.gaia_idx}.Gbp"] = (
-                    float(gaia_result["phot_bp_mean_mag"][0]),
-                    mag_bp_error,
-                )
-
-                print(
-                    f"BP mag = {gaia_result['phot_bp_mean_mag'][0]:.6f} +/- {mag_bp_error:.6f}"
-                )
-
-        if "phot_rp_mean_mag" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["phot_rp_mean_mag"][0]):
-                target_dict[f"GAIA/GAIA{self.gaia_idx}.Grp"] = (
-                    float(gaia_result["phot_rp_mean_mag"][0]),
-                    mag_rp_error,
-                )
-
-                print(
-                    f"RP mag = {gaia_result['phot_rp_mean_mag'][0]:.6f} +/- {mag_rp_error:.6f}"
-                )
-
-        if "grvs_mag" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["grvs_mag"][0]):
-                target_dict[f"GAIA/GAIA{self.gaia_idx}.Grvs"] = (
-                    float(gaia_result["grvs_mag"][0]),
-                    float(gaia_result["grvs_mag_error"][0]),
-                )
-
-                print(
-                    f"GRVS mag = {gaia_result['grvs_mag'][0]:.6f} "
-                    f"+/- {gaia_result['grvs_mag_error'][0]:.6f}"
-                )
-
-        # Create SkyCoord object from the RA and Dec of the selected Gaia source ID
-
-        gaia_coord = SkyCoord(
-            gaia_result["ra"][0],
-            gaia_result["dec"][0],
-            frame="icrs",
-            unit=(u.deg, u.deg),
-        )
-
-        coord_str = gaia_coord.to_string(
-            "hmsdms", alwayssign=True, precision=4, pad=True
-        )
-
-        target_dict["Gaia coordinates"] = coord_str
-
-        if self.gaia_source != gaia_source_id:
-            raise ValueError(
-                f"The requested source ID ({self.gaia_source}) is not "
-                f"equal to the retrieved source ID ({gaia_source_id})."
-            )
-
-        print(f"\nGAIA {self.gaia_release} source ID = {gaia_source_id}")
-        print(f"Reference epoch = {gaia_result['ref_epoch'][0]}")
-
-        print(
-            f"Parallax = {gaia_result['parallax'][0]:.2f} "
-            f"+/- {gaia_result['parallax_error'][0]:.2f} mas"
-        )
-
-        print(
-            f"\nRA = {gaia_result['ra'][0]:.6f} deg +/- {gaia_result['ra_error'][0]:.4f} mas"
-        )
-        print(
-            f"Dec = {gaia_result['dec'][0]:.6f} deg +/- {gaia_result['dec_error'][0]:.4f} mas"
-        )
-        print(f"Coordinates = {coord_str}")
-
-        print(
-            f"\nProper motion RA = {gaia_result['pmra'][0]:.2f} "
-            f"+/- {gaia_result['pmra_error'][0]:.2f} mas/yr"
-        )
-
-        print(
-            f"Proper motion Dec = {gaia_result['pmdec'][0]:.2f} "
-            f"+/- {gaia_result['pmdec_error'][0]:.2f} mas/yr"
-        )
-
-        if "radial_velocity" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["radial_velocity"]):
-                print(
-                    f"Radial velocity = {gaia_result['radial_velocity'][0]:.2f} "
-                    f"+/- {gaia_result['radial_velocity_error'][0]:.2f} km/s"
-                )
-
-        if (
-            "astrometric_chi2_al" in gaia_result.columns
-            and "astrometric_n_good_obs_al" in gaia_result.columns
-        ):
-            if not np.ma.is_masked(
-                gaia_result["astrometric_chi2_al"]
-            ) and not np.ma.is_masked(gaia_result["astrometric_n_good_obs_al"]):
-                uwe = np.sqrt(
-                    gaia_result["astrometric_chi2_al"][0]
-                    / (gaia_result["astrometric_n_good_obs_al"][0] - 5.0)
-                )
-                print(f"\nUWE = {uwe:.2f}")
-
-        if "ruwe" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["ruwe"]):
-                print(f"RUWE = {gaia_result['ruwe'][0]:.2f}")
-                target_dict["RUWE"] = float(gaia_result["ruwe"][0])
-
-        print(
-            f"\nAstrometric excess noise (mas) = {gaia_result['astrometric_excess_noise'][0]:.2f}"
-        )
-
-        if "non_single_star" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["non_single_star"]):
-                print(f"Non single star = {gaia_result['non_single_star'][0]}")
-
-        if "classprob_dsc_combmod_star" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["classprob_dsc_combmod_star"]):
-                print(
-                    "Single star probability from DSC-Combmod = "
-                    f"{gaia_result['classprob_dsc_combmod_star'][0]:.2f}"
-                )
-
-        if "ipd_gof_harmonic_amplitude" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["ipd_gof_harmonic_amplitude"]):
-                print(
-                    "\nIPD variation of goodness of fit = "
-                    f"{gaia_result['ipd_gof_harmonic_amplitude'][0]:.2f}"
-                )
-
-        if "ipd_frac_multi_peak" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["ipd_frac_multi_peak"]):
-                print(
-                    "IPD fraction with multiple peaks = "
-                    f"{gaia_result['ipd_frac_multi_peak'][0]:.2f}"
-                )
-
-        if "bp_rp" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["bp_rp"]):
-                print(f"\nBp - Rp color = {gaia_result['bp_rp'][0]:.2f}")
-
-        if "phot_bp_rp_excess_factor" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["phot_bp_rp_excess_factor"]):
-                print(
-                    f"Bp/Rp excess factor = {gaia_result['phot_bp_rp_excess_factor'][0]:.2f}"
-                )
-
-        if "has_xp_continuous" in gaia_result.columns:
-            print(f"\nXP continuous = {gaia_result['has_xp_continuous'][0]}")
-
-        if "has_xp_sampled" in gaia_result.columns:
-            print(f"XP sampled = {gaia_result['has_xp_sampled'][0]}")
-
-        if "has_rvs" in gaia_result.columns:
-            print(f"RVS spectrum = {gaia_result['has_rvs'][0]}")
-
-        if "teff_gspphot" in gaia_result.columns:
-            if not np.ma.is_masked(gaia_result["teff_gspphot"]):
-                print(
-                    f"\nEffective temperature = {gaia_result['teff_gspphot'][0]:.0f} K"
-                )
-                print(f"Surface gravity = {gaia_result['logg_gspphot'][0]:.2f}")
-                print(f"Metallicity = {gaia_result['mh_gspphot'][0]:.2f}")
-                print(f"G-band extinction = {gaia_result['ag_gspphot'][0]:.2f}")
-                print(
-                    f"A0 (541.4 nm) extinction = {gaia_result['azero_gspphot'][0]:.2f}"
-                )
-
-                target_dict["teff"] = float(gaia_result["teff_gspphot"][0])
-                target_dict["log(g)"] = float(gaia_result["logg_gspphot"][0])
-                target_dict["metallicity"] = float(gaia_result["mh_gspphot"][0])
-                target_dict["ag_ext"] = float(gaia_result["ag_gspphot"][0])
-                target_dict["azero_ext"] = float(gaia_result["azero_gspphot"][0])
-
-        # Gaia XP spectrum
-
-        if get_gaiaxp and (
-            "has_xp_continuous" in gaia_result.columns
-            and gaia_result["has_xp_continuous"][0]
-        ):
-            # Sampling adopted from the GaiaXPy documentation
-            # https://gaiaxpy.readthedocs.io/en/latest/usage.html
-
-            # Default GaiaXPy sampling
-            # sampling = np.arange(336, 1021, 2)
-
-            # Improved sampling at the blue end of the spectrum
-            sampling = np.geomspace(330, 1049.9999999999, 361)
-
-            df_cal, sampling = calibrate(
-                input_object=[f"{self.gaia_source}"],
-                sampling=sampling,
-                truncation=False,
-                with_correlation=True,
-                output_path="./",
-                # output_file=f"{self.gaia_source}_gaiaxp",
-                output_format=None,
-                save_file=False,
-                username=None,
-                password=None,
-            )
-
-            # merge_bp = create_merge(xp='bp', sampling=sampling)
-            # merge_rp = create_merge(xp='rp', sampling=sampling)
-
-            xp_plot = f"gaiaxp_{self.gaia_source}"
-            print(f"\nStoring Gaia XP plot: {xp_plot}_0.jpg")
-
-            plot_spectra(
-                spectra=df_cal,
-                sampling=sampling,
-                multi=False,
-                show_plot=False,
-                output_path="./",
-                output_file=xp_plot,
-                format=None,
-                legend=True,
-            )
-
-            xp_wavel = sampling * 1e-3  # (nm) -> (um)
-            xp_flux = 1e3 * df_cal["flux"][0]  # (W m-2 nm-1) -> (W m-2 um-1)
-            xp_error = 1e3 * df_cal["flux_error"][0]
-
-            xp_cov = correlation_to_covariance(
-                correlation=df_cal["correlation"][0],
-                error=df_cal["flux_error"][0],
-                stdev=1.0,
-            )
-
-            xp_cov *= 1e6  # (W m-2 nm-1)^2 -> (W m-2 um-1)^2
-
-            header = "Wavelength (um) - Flux (W m-2 um-1) - Uncertainty (W m-2 um-1)"
-            xp_spec_file = f"gaiaxp_{self.gaia_source}_spec.dat"
-            xp_spec = np.column_stack([xp_wavel, xp_flux, xp_error])
-            np.savetxt(xp_spec_file, xp_spec, header=header)
-            print(f"Storing Gaia XP spectrum: {xp_spec_file}")
-
-            header = "Covariances (W m-2 um-1)^2"
-            xp_cov_file = f"gaiaxp_{self.gaia_source}_cov.dat"
-            np.savetxt(xp_cov_file, xp_cov, header=header)
-            print(f"Storing Gaia XP covariances: {xp_cov_file}")
-
-        # # Gaia query for another table
-        #
-        # gaia_query = f"""
-        # SELECT *
-        # FROM gaia{self.gaia_release.lower()}.vari_spurious_signals
-        # WHERE source_id = {self.gaia_source}
-        # """
-        #
-        # # Launch the Gaia job and get the results
-        #
-        # gaia_job = Gaia.launch_job(
-        #     gaia_query, dump_to_file=False, verbose=False
-        # )
-        # gaia_result = gaia_job.get_results()
-        #
-        # if len(gaia_result) == 0:
-        #     print("\nTarget has no data")
-        #
-        # else:
-        #     for param_item in gaia_result.columns:
-        #         print(f"   - {param_item} = {gaia_result.columns[param_item][0]}")
-
-        # Gaia query for selected the astrophysical parameters
-
-        if print_astroph:
-            print("\n-> Querying astrophysical parameters...\n")
+            # Gaia query for the selected source ID
 
             gaia_query = f"""
             SELECT *
-            FROM gaia{self.gaia_release.lower()}.astrophysical_parameters
+            FROM gaia{self.gaia_release.lower()}.gaia_source
             WHERE source_id = {self.gaia_source}
             """
 
-            # Launch the Gaia job and get the results
+            print(f"\n-> Querying GAIA {self.gaia_release}...\n")
 
-            gaia_job = Gaia.launch_job(gaia_query, dump_to_file=False, verbose=False)
-            gaia_astro = gaia_job.get_results()
+            gaia_job = Gaia.launch_job(
+                gaia_query, dump_to_file=False, verbose=False
+            )
+            gaia_result = gaia_job.get_results()
+            # print(gaia_result.columns)
 
-            if len(gaia_astro) == 0:
-                print("\nTarget has no data in the astrophysical_parameters catalog")
+            if self.gaia_release == "DR2":
+                # Gaia DR2 VEGAMAG zero points
+                # https://www.cosmos.esa.int/web/gaia/iow_20180316
+
+                gaia_g_zp = (25.6914396869, 0.0011309370)
+                gaia_bp_zp = (25.3488107670, 0.0004899854)
+                gaia_rp_zp = (24.7626744847, 0.0035071711)
+
+            elif self.gaia_release in ["EDR3", "DR3"]:
+                # Gaia (E)DR3 VEGAMAG zero points
+                # https://www.cosmos.esa.int/web/gaia/edr3-passbands
+
+                gaia_g_zp = (25.6873668671, 0.0027553202)
+                gaia_bp_zp = (25.3385422158, 0.0027901700)
+                gaia_rp_zp = (24.7478955012, 0.0037793818)
 
             else:
-                print("\nAstrophysical parameters:")
+                raise ValueError(
+                    f"The '{self.gaia_release}' data release is not supported."
+                )
 
-                for param_item in gaia_astro.columns:
-                    print(f"   - {param_item} = {gaia_astro.columns[param_item][0]}")
+            # Magnitude error, assuming Delta_f << f
+            # Delta_m = -2.5/ln(10) Delta_f/f
+            # Add in quadrature the uncertainty on the zero point
+
+            mag_g_error = (
+                -2.5 / np.log(10.0) / gaia_result["phot_g_mean_flux_over_error"][0]
+            )
+
+            mag_g_error = np.sqrt(mag_g_error**2 + gaia_g_zp[1] ** 2)
+
+            mag_bp_error = (
+                -2.5 / np.log(10.0) / gaia_result["phot_bp_mean_flux_over_error"][0]
+            )
+
+            mag_bp_error = np.sqrt(mag_bp_error**2 + gaia_bp_zp[1] ** 2)
+
+            mag_rp_error = (
+                -2.5 / np.log(10.0) / gaia_result["phot_rp_mean_flux_over_error"][0]
+            )
+
+            mag_rp_error = np.sqrt(mag_rp_error**2 + gaia_rp_zp[1] ** 2)
+
+            if "SOURCE_ID" in gaia_result.columns:
+                gaia_source_id = int(gaia_result["SOURCE_ID"][0])
+            elif "source_id" in gaia_result.columns:
+                gaia_source_id = int(gaia_result["source_id"][0])
+            else:
+                raise ValueError(f"Gaia source ID not found in {gaia_result}")
+
+            target_dict["Gaia ID"] = gaia_source_id
+
+            target_dict["Gaia release"] = self.gaia_release
+
+            target_dict["Gaia epoch"] = gaia_result["ref_epoch"][0]
+
+            target_dict["Gaia RA"] = (
+                float(gaia_result["ra"][0]),  # (deg)
+                float(gaia_result["ra_error"][0] * 1e-3 / 3600.0),  # (mas) -> (deg)
+            )
+
+            target_dict["Gaia Dec"] = (
+                float(gaia_result["dec"][0]),  # (deg)
+                float(gaia_result["dec_error"][0] * 1e-3 / 3600.0),  # (mas) -> (deg)
+            )
+
+            target_dict["Gaia pm RA"] = (
+                float(gaia_result["pmra"][0]),  # (mas yr-1)
+                float(gaia_result["pmra_error"][0]),  # (mas yr-1)
+            )
+
+            target_dict["Gaia pm Dec"] = (
+                float(gaia_result["pmdec"][0]),  # (mas yr-1)
+                float(gaia_result["pmdec_error"][0]),  # (mas yr-1)
+            )
+
+            target_dict["Gaia parallax"] = (
+                float(gaia_result["parallax"][0]),  # (mas)
+                float(gaia_result["parallax_error"][0]),  # (mas)
+            )
+
+            if "phot_g_mean_mag" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["phot_g_mean_mag"][0]):
+                    target_dict[f"GAIA/GAIA{self.gaia_idx}.G"] = (
+                        float(gaia_result["phot_g_mean_mag"][0]),
+                        mag_g_error,
+                    )
+
+                    print(
+                        f"\nG mag = {gaia_result['phot_g_mean_mag'][0]:.6f} +/- {mag_g_error:.6f}"
+                    )
+
+            if "phot_bp_mean_mag" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["phot_bp_mean_mag"][0]):
+                    target_dict[f"GAIA/GAIA{self.gaia_idx}.Gbp"] = (
+                        float(gaia_result["phot_bp_mean_mag"][0]),
+                        mag_bp_error,
+                    )
+
+                    print(
+                        f"BP mag = {gaia_result['phot_bp_mean_mag'][0]:.6f} +/- {mag_bp_error:.6f}"
+                    )
+
+            if "phot_rp_mean_mag" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["phot_rp_mean_mag"][0]):
+                    target_dict[f"GAIA/GAIA{self.gaia_idx}.Grp"] = (
+                        float(gaia_result["phot_rp_mean_mag"][0]),
+                        mag_rp_error,
+                    )
+
+                    print(
+                        f"RP mag = {gaia_result['phot_rp_mean_mag'][0]:.6f} +/- {mag_rp_error:.6f}"
+                    )
+
+            if "grvs_mag" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["grvs_mag"][0]):
+                    target_dict[f"GAIA/GAIA{self.gaia_idx}.Grvs"] = (
+                        float(gaia_result["grvs_mag"][0]),
+                        float(gaia_result["grvs_mag_error"][0]),
+                    )
+
+                    print(
+                        f"GRVS mag = {gaia_result['grvs_mag'][0]:.6f} "
+                        f"+/- {gaia_result['grvs_mag_error'][0]:.6f}"
+                    )
+
+            # Create SkyCoord object from the RA and Dec of the selected Gaia source ID
+
+            gaia_coord = SkyCoord(
+                gaia_result["ra"][0],
+                gaia_result["dec"][0],
+                frame="icrs",
+                unit=(u.deg, u.deg),
+            )
+
+            coord_str = gaia_coord.to_string(
+                "hmsdms", alwayssign=True, precision=4, pad=True
+            )
+
+            target_dict["Gaia coordinates"] = coord_str
+
+            if self.gaia_source != gaia_source_id:
+                raise ValueError(
+                    f"The requested source ID ({self.gaia_source}) is not "
+                    f"equal to the retrieved source ID ({gaia_source_id})."
+                )
+
+            print(f"\nGAIA {self.gaia_release} source ID = {gaia_source_id}")
+            print(f"Reference epoch = {gaia_result['ref_epoch'][0]}")
+
+            print(
+                f"Parallax = {gaia_result['parallax'][0]:.2f} "
+                f"+/- {gaia_result['parallax_error'][0]:.2f} mas"
+            )
+
+            print(
+                f"\nRA = {gaia_result['ra'][0]:.6f} deg +/- {gaia_result['ra_error'][0]:.4f} mas"
+            )
+            print(
+                f"Dec = {gaia_result['dec'][0]:.6f} deg +/- {gaia_result['dec_error'][0]:.4f} mas"
+            )
+            print(f"Coordinates = {coord_str}")
+
+            print(
+                f"\nProper motion RA = {gaia_result['pmra'][0]:.2f} "
+                f"+/- {gaia_result['pmra_error'][0]:.2f} mas/yr"
+            )
+
+            print(
+                f"Proper motion Dec = {gaia_result['pmdec'][0]:.2f} "
+                f"+/- {gaia_result['pmdec_error'][0]:.2f} mas/yr"
+            )
+
+            if "radial_velocity" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["radial_velocity"]):
+                    print(
+                        f"Radial velocity = {gaia_result['radial_velocity'][0]:.2f} "
+                        f"+/- {gaia_result['radial_velocity_error'][0]:.2f} km/s"
+                    )
+
+            if (
+                "astrometric_chi2_al" in gaia_result.columns
+                and "astrometric_n_good_obs_al" in gaia_result.columns
+            ):
+                if not np.ma.is_masked(
+                    gaia_result["astrometric_chi2_al"]
+                ) and not np.ma.is_masked(gaia_result["astrometric_n_good_obs_al"]):
+                    uwe = np.sqrt(
+                        gaia_result["astrometric_chi2_al"][0]
+                        / (gaia_result["astrometric_n_good_obs_al"][0] - 5.0)
+                    )
+                    print(f"\nUWE = {uwe:.2f}")
+
+            if "ruwe" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["ruwe"]):
+                    print(f"RUWE = {gaia_result['ruwe'][0]:.2f}")
+                    target_dict["RUWE"] = float(gaia_result["ruwe"][0])
+
+            print(
+                f"\nAstrometric excess noise (mas) = {gaia_result['astrometric_excess_noise'][0]:.2f}"
+            )
+
+            if "non_single_star" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["non_single_star"]):
+                    print(f"Non single star = {gaia_result['non_single_star'][0]}")
+
+            if "classprob_dsc_combmod_star" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["classprob_dsc_combmod_star"]):
+                    print(
+                        "Single star probability from DSC-Combmod = "
+                        f"{gaia_result['classprob_dsc_combmod_star'][0]:.2f}"
+                    )
+
+            if "ipd_gof_harmonic_amplitude" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["ipd_gof_harmonic_amplitude"]):
+                    print(
+                        "\nIPD variation of goodness of fit = "
+                        f"{gaia_result['ipd_gof_harmonic_amplitude'][0]:.2f}"
+                    )
+
+            if "ipd_frac_multi_peak" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["ipd_frac_multi_peak"]):
+                    print(
+                        "IPD fraction with multiple peaks = "
+                        f"{gaia_result['ipd_frac_multi_peak'][0]:.2f}"
+                    )
+
+            if "bp_rp" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["bp_rp"]):
+                    print(f"\nBp - Rp color = {gaia_result['bp_rp'][0]:.2f}")
+
+            if "phot_bp_rp_excess_factor" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["phot_bp_rp_excess_factor"]):
+                    print(
+                        f"Bp/Rp excess factor = {gaia_result['phot_bp_rp_excess_factor'][0]:.2f}"
+                    )
+
+            if "has_xp_continuous" in gaia_result.columns:
+                print(f"\nXP continuous = {gaia_result['has_xp_continuous'][0]}")
+
+            if "has_xp_sampled" in gaia_result.columns:
+                print(f"XP sampled = {gaia_result['has_xp_sampled'][0]}")
+
+            if "has_rvs" in gaia_result.columns:
+                print(f"RVS spectrum = {gaia_result['has_rvs'][0]}")
+
+            if "teff_gspphot" in gaia_result.columns:
+                if not np.ma.is_masked(gaia_result["teff_gspphot"]):
+                    print(
+                        f"\nEffective temperature = {gaia_result['teff_gspphot'][0]:.0f} K"
+                    )
+                    print(f"Surface gravity = {gaia_result['logg_gspphot'][0]:.2f}")
+                    print(f"Metallicity = {gaia_result['mh_gspphot'][0]:.2f}")
+                    print(f"G-band extinction = {gaia_result['ag_gspphot'][0]:.2f}")
+                    print(
+                        f"A0 (541.4 nm) extinction = {gaia_result['azero_gspphot'][0]:.2f}"
+                    )
+
+                    target_dict["teff"] = float(gaia_result["teff_gspphot"][0])
+                    target_dict["log(g)"] = float(gaia_result["logg_gspphot"][0])
+                    target_dict["metallicity"] = float(gaia_result["mh_gspphot"][0])
+                    target_dict["ag_ext"] = float(gaia_result["ag_gspphot"][0])
+                    target_dict["azero_ext"] = float(gaia_result["azero_gspphot"][0])
+
+            # Gaia XP spectrum
+
+            if get_gaiaxp and (
+                "has_xp_continuous" in gaia_result.columns
+                and gaia_result["has_xp_continuous"][0]
+            ):
+                # Sampling adopted from the GaiaXPy documentation
+                # https://gaiaxpy.readthedocs.io/en/latest/usage.html
+
+                # Default GaiaXPy sampling
+                # sampling = np.arange(336, 1021, 2)
+
+                # Improved sampling at the blue end of the spectrum
+                sampling = np.geomspace(330, 1049.9999999999, 361)
+
+                df_cal, sampling = calibrate(
+                    input_object=[f"{self.gaia_source}"],
+                    sampling=sampling,
+                    truncation=False,
+                    with_correlation=True,
+                    output_path="./",
+                    # output_file=f"{self.gaia_source}_gaiaxp",
+                    output_format=None,
+                    save_file=False,
+                    username=None,
+                    password=None,
+                )
+
+                # merge_bp = create_merge(xp='bp', sampling=sampling)
+                # merge_rp = create_merge(xp='rp', sampling=sampling)
+
+                xp_plot = f"gaiaxp_{self.gaia_source}"
+                print(f"\nStoring Gaia XP plot: {xp_plot}_0.jpg")
+
+                plot_spectra(
+                    spectra=df_cal,
+                    sampling=sampling,
+                    multi=False,
+                    show_plot=False,
+                    output_path="./",
+                    output_file=xp_plot,
+                    format=None,
+                    legend=True,
+                )
+
+                xp_wavel = sampling * 1e-3  # (nm) -> (um)
+                xp_flux = 1e3 * df_cal["flux"][0]  # (W m-2 nm-1) -> (W m-2 um-1)
+                xp_error = 1e3 * df_cal["flux_error"][0]
+
+                xp_cov = correlation_to_covariance(
+                    correlation=df_cal["correlation"][0],
+                    error=df_cal["flux_error"][0],
+                    stdev=1.0,
+                )
+
+                xp_cov *= 1e6  # (W m-2 nm-1)^2 -> (W m-2 um-1)^2
+
+                header = "Wavelength (um) - Flux (W m-2 um-1) - Uncertainty (W m-2 um-1)"
+                xp_spec_file = f"gaiaxp_{self.gaia_source}_spec.dat"
+                xp_spec = np.column_stack([xp_wavel, xp_flux, xp_error])
+                np.savetxt(xp_spec_file, xp_spec, header=header)
+                print(f"Storing Gaia XP spectrum: {xp_spec_file}")
+
+                header = "Covariances (W m-2 um-1)^2"
+                xp_cov_file = f"gaiaxp_{self.gaia_source}_cov.dat"
+                np.savetxt(xp_cov_file, xp_cov, header=header)
+                print(f"Storing Gaia XP covariances: {xp_cov_file}")
+
+            # # Gaia query for another table
+            #
+            # gaia_query = f"""
+            # SELECT *
+            # FROM gaia{self.gaia_release.lower()}.vari_spurious_signals
+            # WHERE source_id = {self.gaia_source}
+            # """
+            #
+            # # Launch the Gaia job and get the results
+            #
+            # gaia_job = Gaia.launch_job(
+            #     gaia_query, dump_to_file=False, verbose=False
+            # )
+            # gaia_result = gaia_job.get_results()
+            #
+            # if len(gaia_result) == 0:
+            #     print("\nTarget has no data")
+            #
+            # else:
+            #     for param_item in gaia_result.columns:
+            #         print(f"   - {param_item} = {gaia_result.columns[param_item][0]}")
+
+            # Gaia query for selected the astrophysical parameters
+
+            if print_astroph:
+                print("\n-> Querying astrophysical parameters...\n")
+
+                gaia_query = f"""
+                SELECT *
+                FROM gaia{self.gaia_release.lower()}.astrophysical_parameters
+                WHERE source_id = {self.gaia_source}
+                """
+
+                # Launch the Gaia job and get the results
+
+                gaia_job = Gaia.launch_job(gaia_query, dump_to_file=False, verbose=False)
+                gaia_astro = gaia_job.get_results()
+
+                if len(gaia_astro) == 0:
+                    print("\nTarget has no data in the astrophysical_parameters catalog")
+
+                else:
+                    print("\nAstrophysical parameters:")
+
+                    for param_item in gaia_astro.columns:
+                        print(f"   - {param_item} = {gaia_astro.columns[param_item][0]}")
 
         # Add spectral type to the Simbad output
 
@@ -725,7 +750,7 @@ class CaliStar:
         vizier_obj = Vizier(
             columns=["*", "+_r", "BTmag", "e_BTmag", "VTmag", "e_VTmag"],
             catalog=["I/259/tyc2", "II/246/out", "II/328/allwise", "II/311/wise"],
-            timeout=10.0,
+            timeout=60.0,
             row_limit=1,
         )
         vizier_obj.VIZIER_SERVER = self.vizier.VIZIER_SERVER
@@ -1200,7 +1225,7 @@ class CaliStar:
 
         warnings.filterwarnings("ignore", category=UserWarning)
 
-        vizier_obj = Vizier(columns=["*", "+_r"], timeout=10.0, row_limit=1)
+        vizier_obj = Vizier(columns=["*", "+_r"], timeout=60.0, row_limit=1)
         vizier_obj.VIZIER_SERVER = self.vizier.VIZIER_SERVER
 
         for gaia_item in tqdm(gaia_results):
