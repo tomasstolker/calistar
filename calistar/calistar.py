@@ -55,8 +55,8 @@ class CaliStar:
             the DR2 or DR3 catalog as argument of ``gaia_release``.
         gaia_release : str, None
             Data release of the Gaia catalog that will be used for the
-            queries (``"DR2"``, ``"EDR3"``, or ``"DR3"``). The default
-            release is DR3 when the argument is set to ``None``.
+            queries (``"DR2"``, ``"EDR3"``, ``"DR3"``, or ``"DR4"``).
+            The default release is DR4 when the argument is set to ``None``.
         simbad_server : str, None
             SIMBAD server URL to use for queries. The default url
             (``"simbad.cds.unistra.fr"``) is used when the argument is
@@ -155,9 +155,9 @@ class CaliStar:
         self.gaia_release = gaia_release
 
         if self.gaia_release is None:
-            self.gaia_release = "DR3"
+            self.gaia_release = "DR4"
 
-        if self.gaia_release not in ["DR2", "EDR3", "DR3"]:
+        if self.gaia_release not in ["DR2", "EDR3", "DR3", "DR4"]:
             raise ValueError(
                 "The argument of 'gaia_release' should "
                 "be set to 'DR2', 'EDR3', or 'DR3'."
@@ -179,6 +179,11 @@ class CaliStar:
             self.gaia_idx = 3
             if not self.skip_gaia:
                 Gaia.MAIN_GAIA_TABLE = "gaiadr3.gaia_source"
+
+        elif self.gaia_release == "DR4":
+            self.gaia_idx = 4
+            if not self.skip_gaia:
+                Gaia.MAIN_GAIA_TABLE = "gaiadr4.gaia_source"
 
         # Filter IDs from the SVO Filter Profile Service
 
@@ -275,6 +280,8 @@ class CaliStar:
         else:
             # Gaia query for the selected source ID
 
+            from astroquery.gaia import Gaia
+
             gaia_query = f"""
             SELECT *
             FROM gaia{self.gaia_release.lower()}.gaia_source
@@ -283,9 +290,16 @@ class CaliStar:
 
             print(f"\n-> Querying GAIA {self.gaia_release}...\n")
 
-            gaia_job = Gaia.launch_job(
-                gaia_query, dump_to_file=False, verbose=False
-            )
+            # Log in to the Gaia Archive
+
+            credentials_file = Path.home() / ".gaia_credentials"
+
+            if credentials_file.is_file():
+                Gaia.login(credentials_file=credentials_file)
+            else:
+                Gaia.login()
+
+            gaia_job = Gaia.launch_job(gaia_query, dump_to_file=False, verbose=False)
             gaia_result = gaia_job.get_results()
             # print(gaia_result.columns)
 
@@ -304,6 +318,14 @@ class CaliStar:
                 gaia_g_zp = (25.6873668671, 0.0027553202)
                 gaia_bp_zp = (25.3385422158, 0.0027901700)
                 gaia_rp_zp = (24.7478955012, 0.0037793818)
+
+            elif self.gaia_release == "DR4":
+                # Gaia DR4 VEGAMAG zero points (v3.5 passbands)
+                # https://www.cosmos.esa.int/web/gaia/dr4-passbands
+
+                gaia_g_zp = (25.6273, 0.0015)
+                gaia_bp_zp = (25.3373, 0.0021)
+                gaia_rp_zp = (24.7747, 0.0015)
 
             else:
                 raise ValueError(
@@ -610,7 +632,9 @@ class CaliStar:
 
                 xp_cov *= 1e6  # (W m-2 nm-1)^2 -> (W m-2 um-1)^2
 
-                header = "Wavelength (um) - Flux (W m-2 um-1) - Uncertainty (W m-2 um-1)"
+                header = (
+                    "Wavelength (um) - Flux (W m-2 um-1) - Uncertainty (W m-2 um-1)"
+                )
                 xp_spec_file = f"gaiaxp_{self.gaia_source}_spec.dat"
                 xp_spec = np.column_stack([xp_wavel, xp_flux, xp_error])
                 np.savetxt(xp_spec_file, xp_spec, header=header)
@@ -648,25 +672,39 @@ class CaliStar:
             if print_astroph:
                 print("\n-> Querying astrophysical parameters...\n")
 
-                gaia_query = f"""
-                SELECT *
-                FROM gaia{self.gaia_release.lower()}.astrophysical_parameters
-                WHERE source_id = {self.gaia_source}
-                """
+                if self.gaia_release == "DR4":
+                    gaia_query = f"""
+                    SELECT *
+                    FROM gaia{self.gaia_release.lower()}.ap_xp
+                    WHERE source_id = {self.gaia_source}
+                    """
+
+                else:
+                    gaia_query = f"""
+                    SELECT *
+                    FROM gaia{self.gaia_release.lower()}.astrophysical_parameters
+                    WHERE source_id = {self.gaia_source}
+                    """
 
                 # Launch the Gaia job and get the results
 
-                gaia_job = Gaia.launch_job(gaia_query, dump_to_file=False, verbose=False)
+                gaia_job = Gaia.launch_job(
+                    gaia_query, dump_to_file=False, verbose=False
+                )
                 gaia_astro = gaia_job.get_results()
 
                 if len(gaia_astro) == 0:
-                    print("\nTarget has no data in the astrophysical_parameters catalog")
+                    print(
+                        "\nTarget has no data in the astrophysical_parameters catalog"
+                    )
 
                 else:
                     print("\nAstrophysical parameters:")
 
                     for param_item in gaia_astro.columns:
-                        print(f"   - {param_item} = {gaia_astro.columns[param_item][0]}")
+                        print(
+                            f"   - {param_item} = {gaia_astro.columns[param_item][0]}"
+                        )
 
         # Add spectral type to the Simbad output
 
@@ -1183,6 +1221,15 @@ class CaliStar:
           AND parallax IS NOT NULL
         ORDER BY ang_sep ASC
         """
+
+        # Log in to the Gaia Archive
+
+        credentials_file = Path.home() / ".gaia_credentials"
+
+        if credentials_file.is_file():
+            Gaia.login(credentials_file=credentials_file)
+        else:
+            Gaia.login()
 
         # Launch the Gaia job and get the results
 
